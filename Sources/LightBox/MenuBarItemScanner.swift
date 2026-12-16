@@ -13,6 +13,9 @@ struct MenuBarSnapshot {
     var overflowFrame: CGRect?
     /// Which strategy produced this snapshot: "MenuBarAgent" or "per-app".
     var source = ""
+    /// macOS 26+: what each copy of the bar on the preferred display did with our separator (one copy
+    /// per Space). Empty when unknown, for example before macOS 26.
+    var separatorPlacements: [MenuBarGeometry.SeparatorPlacement] = []
 }
 
 /// Finds the menu bar icons through the Accessibility API.
@@ -21,6 +24,10 @@ struct MenuBarSnapshot {
 /// icon is a top-level group in that window; the group's child is a remote element that belongs to the
 /// app owning the icon, so `AXUIElementGetPid` on it names the owner. System extras (Wi-Fi, Battery, ...)
 /// belong to MenuBarAgent itself and carry an `AXMenuExtra` element with an identifier.
+///
+/// MenuBarAgent keeps a separate copy of the bar for every display (when "Displays have separate Spaces" is
+/// on), each laid out on its own. Positions are taken from the display named by `preferredPoint`: the one
+/// the box is on, which is where the user is working and where the panel opens.
 ///
 /// **Older macOS:** each app exposes its icons as children of its own `AXExtrasMenuBar` attribute.
 enum MenuBarItemScanner {
@@ -44,19 +51,20 @@ enum MenuBarItemScanner {
         }
     }
 
-    /// Scans on a background queue.
-    static func scan(_ apps: [AppInfo]) async -> MenuBarSnapshot {
+    /// Scans on a background queue. `preferredPoint` (top-left coordinates) picks the display whose copy
+    /// of the bar positions come from; nil prefers the main display's.
+    static func scan(_ apps: [AppInfo], preferredPoint: CGPoint? = nil) async -> MenuBarSnapshot {
         await withCheckedContinuation { continuation in
             DispatchQueue.global(qos: .userInitiated).async {
-                continuation.resume(returning: scanSync(apps))
+                continuation.resume(returning: scanSync(apps, preferredPoint: preferredPoint))
             }
         }
     }
 
-    static func scanSync(_ apps: [AppInfo]) -> MenuBarSnapshot {
+    static func scanSync(_ apps: [AppInfo], preferredPoint: CGPoint? = nil) -> MenuBarSnapshot {
         let snapshot: MenuBarSnapshot
         if let agent = apps.first(where: { $0.bundleID == agentBundleID }) {
-            snapshot = scanMenuBarAgent(agent, apps: apps)
+            snapshot = scanMenuBarAgent(agent, apps: apps, preferredPoint: preferredPoint)
         } else {
             snapshot = scanPerApp(apps)
         }
@@ -88,8 +96,10 @@ enum MenuBarItemScanner {
         let isSystem: Bool
     }
 
-    /// One of MenuBarAgent's copies of the bar.
+    /// One of MenuBarAgent's copies of the bar. Each display has a few.
     private struct BarCopy {
+        /// The copy's window, in top-left coordinates: tells which display it is on.
+        var windowFrame: CGRect?
         var entries: [RawItem] = []
         var chevronID: String?
         var chevronFrame: CGRect?
@@ -103,7 +113,7 @@ enum MenuBarItemScanner {
         }
     }
 
-    private static func scanMenuBarAgent(_ agent: AppInfo, apps: [AppInfo]) -> MenuBarSnapshot {
+    private static func scanMenuBarAgent(_ agent: AppInfo, apps: [AppInfo], preferredPoint: CGPoint?) -> MenuBarSnapshot {
         var snapshot = MenuBarSnapshot(source: "MenuBarAgent")
         let ownPID = ProcessInfo.processInfo.processIdentifier
         let appsByPID = Dictionary(apps.map { ($0.pid, $0) }, uniquingKeysWith: { first, _ in first })
@@ -116,7 +126,7 @@ enum MenuBarItemScanner {
         // MenuBarAgent keeps several copies of the bar (windows); the same icon shows up in each.
         var copies: [BarCopy] = []
         for window in windows {
-            var copy = BarCopy()
+            var copy = BarCopy(windowFrame: window.frame)
             for group in window.elements(kAXChildrenAttribute) {
                 AXUIElementSetMessagingTimeout(group, 0.25)
                 guard let frame = group.frame else { continue }
@@ -160,15 +170,46 @@ enum MenuBarItemScanner {
             copies.append(copy)
         }
 
+        // Copies on the preferred display come first: each display lays its bar out on its own, so a
+        // position from one display says nothing about another. Without a preferred point, the main
+        // display's copies (the ones at the origin) come first.
+        let point = preferredPoint ?? CGPoint(x: 1, y: 1)
+        let onPreferredDisplay = copies.map { $0.windowFrame?.contains(point) ?? false }
+        let hasPreferredCopy = onPreferredDisplay.contains(true)
+
         // Take positions from the best-ranked copy that has the icon. Match an icon across copies by its
         // owner and its order among that owner's icons, and pick up a pressable button from any copy.
         let ordered = copies.enumerated()
-            .sorted { ($0.element.rank, $0.offset) < ($1.element.rank, $1.offset) }
+            .sorted {
+                (onPreferredDisplay[$0.offset] ? 0 : 1, $0.element.rank, $0.offset)
+                    < (onPreferredDisplay[$1.offset] ? 0 : 1, $1.element.rank, $1.offset)
+            }
             .map(\.element)
-        snapshot.overflowFrame = ordered.first { $0.chevronFrame != nil }?.chevronFrame
+        // The chevron only counts on the preferred display; another display's chevron is somewhere else.
+        let chevronCopies = hasPreferredCopy ? ordered.filter { $0.windowFrame?.contains(point) ?? false } : ordered
+        snapshot.overflowFrame = chevronCopies.first { $0.chevronFrame != nil }?.chevronFrame
 
+        // Our separator in each copy on the preferred display: by its identifier, or, when the copy has no
+        // button to read one from, as the left one of our two items.
+        func isOwn(_ entry: RawItem) -> Bool {
+            entry.ownerPID == ownPID || entry.identifier == boxIdentifier || entry.identifier == separatorIdentifier
+        }
+        func separatorFrame(in copy: BarCopy) -> CGRect? {
+            let own = copy.entries.filter(isOwn)
+            if let named = own.first(where: { $0.identifier == separatorIdentifier }) { return named.frame }
+            let others = own.filter { $0.identifier != boxIdentifier }
+            guard own.count >= 2 else { return nil }
+            return others.min { $0.frame.minX < $1.frame.minX }?.frame
+        }
+        snapshot.separatorPlacements = chevronCopies
+            .filter { copy in copy.entries.contains(where: isOwn) }
+            .map { MenuBarGeometry.separatorPlacement(separatorFrame: separatorFrame(in: $0), chevronFrame: $0.chevronFrame) }
+
+        // An icon missing from the preferred display (our separator, when MenuBarAgent dropped it there)
+        // must not borrow a position from another display. Other displays' copies only lend buttons.
         var merged: [String: RawItem] = [:]
         for copy in ordered {
+            let lendsPositions = !hasPreferredCopy || (copy.windowFrame?.contains(point) ?? false)
             var ordinals: [String: Int] = [:]
             for entry in copy.entries.sorted(by: { $0.frame.minX < $1.frame.minX }) {
                 let owner = entry.isSystem ? "system:\(entry.identifier ?? "")" : "\(entry.ownerPID)"
@@ -176,7 +217,7 @@ enum MenuBarItemScanner {
                 ordinals[owner] = ordinal + 1
                 let key = "\(owner)#\(ordinal)"
                 guard var existing = merged[key] else {
-                    merged[key] = entry
+                    if lendsPositions { merged[key] = entry }
                     continue
                 }
                 if !existing.targetIsButton, entry.targetIsButton {

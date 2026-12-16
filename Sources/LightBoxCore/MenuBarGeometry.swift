@@ -41,19 +41,112 @@ public enum MenuBarGeometry {
         return !onScreen
     }
 
-    /// Width for the collapsed separator on macOS 26+.
+    /// First guess for the collapsed separator width on macOS 26+. `SeparatorWidthSearch` corrects it
+    /// when the menu bar shows the guess was wrong.
     ///
     /// Measured on macOS 27.3: MenuBarAgent moves the separator, and every icon left of it, into its own
-    /// overflow when the separator is a bit wider than the free room left of the box. An item that is much
-    /// wider (about 1.5x the room or more) is dropped from the bar instead and hides nothing. So: the free
-    /// room plus a small margin.
+    /// overflow once the separator no longer fits left of the box (`statusAreaMinX`). Narrower, and it
+    /// stays in the bar as an empty gap (sometimes with the icons pushed behind a `«` far to its left).
+    /// Too wide, and MenuBarAgent drops it from the bar altogether and hides nothing: on a 1920 pt display
+    /// that happened at 945 pt, about half the display's width.
     ///
     /// - Parameters:
-    ///   - boxMinX: the box's left edge.
-    ///   - statusAreaMinX: where status items may start: the right edge of the notch or of the frontmost
-    ///     app's menus, whichever is further right.
-    public static func collapsedSeparatorLength(boxMinX: CGFloat, statusAreaMinX: CGFloat, margin: CGFloat = 40) -> CGFloat {
-        max(boxMinX - statusAreaMinX + margin, margin)
+    ///   - boxMinX: the box's left edge on the display the width is for.
+    ///   - statusAreaMinX: where status items may start on that display (`statusAreaMinX(screenFrame:...)`).
+    ///   - maxLength: the widest the separator may get before MenuBarAgent drops it.
+    public static func collapsedSeparatorLength(
+        boxMinX: CGFloat,
+        statusAreaMinX: CGFloat,
+        maxLength: CGFloat = .greatestFiniteMagnitude,
+        margin: CGFloat = 40
+    ) -> CGFloat {
+        min(max(boxMinX - statusAreaMinX + margin, margin), max(maxLength, margin))
+    }
+
+    /// The widest a collapsed separator may get on a display before MenuBarAgent drops it (about half the
+    /// display's width, measured on a 1920 pt display), less a safety margin.
+    public static func maxSeparatorLength(screenFrame: CGRect, margin: CGFloat = 30) -> CGFloat {
+        screenFrame.width / 2 - margin
+    }
+
+    /// Where status items may start on one display's menu bar (global x): the notch's right edge
+    /// (`notchRightX`, from `NSScreen.auxiliaryTopRightArea`) or, on a display without a notch, a quarter
+    /// of the way across. Measured on macOS 27.3 with a 1920 pt external display: the separator hid icons
+    /// once its left edge crossed about 480 pt, in every Space, whatever app was frontmost.
+    public static func statusAreaMinX(
+        screenFrame: CGRect,
+        notchRightX: CGFloat?,
+        reservedAppMenuShare: CGFloat = 0.25
+    ) -> CGFloat {
+        let share = screenFrame.minX + screenFrame.width * reservedAppMenuShare
+        guard let notchRightX else { return share }
+        return max(share, notchRightX)
+    }
+
+    // MARK: - Checking the collapsed width
+
+    /// What one copy of the menu bar did with the collapsed separator.
+    public enum SeparatorPlacement: Sendable, Equatable {
+        /// In macOS's overflow with the icons left of it: the `«` chevron sits by the box.
+        case hidden
+        /// Still in the bar: an empty gap, possibly with icons visible or with the chevron far to its left.
+        case showing
+        /// Gone from the bar: MenuBarAgent dropped it because it was too wide, so it hides nothing.
+        case dropped
+    }
+
+    /// Reads one copy of the bar. When the separator is hidden, MenuBarAgent still reports its old frame,
+    /// but the chevron moves next to the box, inside that frame. When the separator is still showing, the
+    /// chevron (if any) is left of it, or missing.
+    public static func separatorPlacement(separatorFrame: CGRect?, chevronFrame: CGRect?) -> SeparatorPlacement {
+        guard let separatorFrame else { return .dropped }
+        guard let chevronFrame, chevronFrame.minX > separatorFrame.minX else { return .showing }
+        return .hidden
+    }
+
+    /// One display has a copy of the bar for each Space, each laid out for that Space's app menus. The
+    /// width is right only when every copy hides the separator. Dropped wins, since only a narrower width
+    /// can fix it. nil when there was nothing to read.
+    public static func combinedPlacement(_ placements: [SeparatorPlacement]) -> SeparatorPlacement? {
+        if placements.isEmpty { return nil }
+        if placements.contains(.dropped) { return .dropped }
+        if placements.contains(.showing) { return .showing }
+        return .hidden
+    }
+
+    /// Narrows in on a width that hides the separator: wider while it shows, narrower when it is dropped.
+    public struct SeparatorWidthSearch: Sendable {
+        /// The widest width seen still showing.
+        public private(set) var tooNarrow: CGFloat?
+        /// The narrowest width seen dropped.
+        public private(set) var tooWide: CGFloat?
+        public let resolution: CGFloat
+
+        public init(resolution: CGFloat = 4) {
+            self.resolution = resolution
+        }
+
+        /// The width to try after `width` gave `placement`; nil when it is hidden, or when no width is left
+        /// to try between the too narrow and too wide ones.
+        public mutating func next(after width: CGFloat, placement: SeparatorPlacement) -> CGFloat? {
+            switch placement {
+            case .hidden: return nil
+            case .showing: tooNarrow = max(tooNarrow ?? width, width)
+            case .dropped: tooWide = min(tooWide ?? width, width)
+            }
+            switch (tooNarrow, tooWide) {
+            case let (low?, high?):
+                guard high - low > 2 * resolution else { return nil }
+                return ((low + high) / 2).rounded()
+            case let (low?, nil):
+                return (low + max(60, low * 0.15)).rounded()
+            case let (nil, high?):
+                guard high > 40 else { return nil }
+                return max(40, (high * 0.8).rounded())
+            case (nil, nil):
+                return nil
+            }
+        }
     }
 
     /// Where to put a panel of `panelSize` so it hangs centered under `anchor`, kept inside `visibleFrame`.

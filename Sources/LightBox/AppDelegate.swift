@@ -77,13 +77,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     // MARK: Layout
 
-    /// Scans the menu bar (needs Accessibility) and records diagnostics.
+    /// Scans the menu bar (needs Accessibility) and, when `record` is set, writes diagnostics.
     @discardableResult
-    private func takeSnapshot(event: String) async -> MenuBarSnapshot? {
+    private func takeSnapshot(event: String, record: Bool = true) async -> MenuBarSnapshot? {
         guard Permissions.accessibility else { return nil }
-        let snapshot = await MenuBarItemScanner.scan(MenuBarItemScanner.runningApps())
+        let snapshot = await MenuBarItemScanner.scan(MenuBarItemScanner.runningApps(), preferredPoint: activeBarPoint())
         lastSnapshot = snapshot
-        Diagnostics.write(snapshot: snapshot, statusBar: statusBar, event: event)
+        if record { Diagnostics.write(snapshot: snapshot, statusBar: statusBar, event: event) }
         return snapshot
     }
 
@@ -111,48 +111,79 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let length = collapsedLength(snapshot)
         statusBar.collapse(length: length)
         await settleAndRecord(event: "collapse to \(Int(length)) pt")
+        scheduleWidthCheck()
         return true
     }
 
-    /// The collapsed separator width: a fixed override, the legacy huge width before macOS 26, or just more
-    /// than the free room left of the box (see `MenuBarGeometry.collapsedSeparatorLength`).
+    /// The collapsed separator width: a fixed override, the legacy huge width before macOS 26, the width
+    /// that last worked for this display and box position, or a first guess (see
+    /// `MenuBarGeometry.collapsedSeparatorLength`) that `checkCollapsedWidth` then corrects.
+    ///
+    /// With several displays, each has its own menu bar and MenuBarAgent lays each one out on its own, but a
+    /// status item has one width everywhere. The working widths differ a lot (about 150–250 pt on a notched
+    /// 14" display, about 910–930 pt on a 1920 pt external one), so no single width hides the icons on both.
+    /// The width is worked out for the display the box is on: macOS moves our status item windows to the
+    /// active menu bar, which is where the user is working and where the panel opens.
     private func collapsedLength(_ snapshot: MenuBarSnapshot?) -> CGFloat {
         if let override = StatusBarController.collapsedLengthOverride { return override }
         guard Self.menuBarAgentIsRunning else { return StatusBarController.legacyCollapsedLength }
-        let boxMinX = snapshot?.boxFrame?.minX ?? statusBar.boxFrame?.minX ?? 0
-        return MenuBarGeometry.collapsedSeparatorLength(boxMinX: boxMinX, statusAreaMinX: Self.statusAreaMinX())
+        let boxFrame = statusBar.boxFrame // Cocoa; x is the same in both coordinate systems
+            ?? snapshot?.boxFrame.map { MenuBarGeometry.flip($0, primaryScreenHeight: Screens.primaryHeight) }
+        guard let boxFrame else { return 40 }
+        if let key = widthKey(), let known = workingWidths[key] { return known }
+        let screen = NSScreen.screens.first { $0.frame.intersects(boxFrame) } ?? NSScreen.screens.first
+        guard let screen else { return 40 }
+        return MenuBarGeometry.collapsedSeparatorLength(
+            boxMinX: boxFrame.minX,
+            statusAreaMinX: MenuBarGeometry.statusAreaMinX(screenFrame: screen.frame, notchRightX: screen.auxiliaryTopRightArea?.minX),
+            maxLength: MenuBarGeometry.maxSeparatorLength(screenFrame: screen.frame)
+        )
+    }
+
+    /// Widths that hid the icons, by display and box position (`widthKey`).
+    private var workingWidths: [String: CGFloat] = [:]
+
+    /// The display the box is on and where on it the box sits.
+    private func widthKey() -> String? {
+        guard let box = statusBar.boxFrame,
+              let screen = NSScreen.screens.first(where: { $0.frame.intersects(box) }) else { return nil }
+        let number = (screen.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber)?.intValue ?? 0
+        return "\(number)@\(Int(box.minX - screen.frame.minX))"
+    }
+
+    /// The middle of the box in top-left coordinates: names the display whose menu bar is active, so scans
+    /// read that display's copy of the bar.
+    private func activeBarPoint() -> CGPoint? {
+        guard let frame = statusBar.boxFrame else { return nil }
+        let topLeft = MenuBarGeometry.flip(frame, primaryScreenHeight: Screens.primaryHeight)
+        return CGPoint(x: topLeft.midX, y: topLeft.midY)
     }
 
     private static var menuBarAgentIsRunning: Bool {
         !NSRunningApplication.runningApplications(withBundleIdentifier: MenuBarItemScanner.agentBundleID).isEmpty
     }
 
-    /// Where status items may start on the main menu bar: right of the notch, and right of the frontmost
-    /// app's menus.
-    private static func statusAreaMinX() -> CGFloat {
-        let screen = NSScreen.screens.first
-        var minX = screen?.auxiliaryTopRightArea?.minX ?? screen?.frame.minX ?? 0
-        if Permissions.accessibility, let front = NSWorkspace.shared.frontmostApplication {
-            let app = AXUIElementCreateApplication(front.processIdentifier)
-            AXUIElementSetMessagingTimeout(app, 0.2)
-            if let bar = app.value(kAXMenuBarAttribute), CFGetTypeID(bar) == AXUIElementGetTypeID() {
-                let menusEnd = (bar as! AXUIElement).elements(kAXChildrenAttribute)
-                    .compactMap(\.frame).filter { $0.width > 0 }.map(\.maxX).max() ?? 0
-                minX = max(minX, menusEnd)
-            }
-        }
-        return minX
-    }
-
-    /// The free room changes with the frontmost app's menus and with the displays, so keep the collapsed
-    /// width in step.
+    /// The room left of the box changes with the displays, with which display's menu bar is active, and
+    /// with the app menus in each Space, so keep the collapsed width in step.
     private func observeRoomChanges() {
         let workspace = NSWorkspace.shared.notificationCenter
-        workspace.addObserver(forName: NSWorkspace.didActivateApplicationNotification, object: nil, queue: .main) { [weak self] _ in
-            MainActor.assumeIsolated { self?.scheduleLengthUpdate() }
+        for name in [NSWorkspace.didActivateApplicationNotification, NSWorkspace.activeSpaceDidChangeNotification] {
+            workspace.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in
+                MainActor.assumeIsolated { self?.scheduleLengthUpdate() }
+            }
         }
         NotificationCenter.default.addObserver(forName: NSApplication.didChangeScreenParametersNotification, object: nil, queue: .main) { [weak self] _ in
-            MainActor.assumeIsolated { self?.scheduleLengthUpdate() }
+            MainActor.assumeIsolated {
+                self?.workingWidths = [:]
+                self?.scheduleLengthUpdate()
+            }
+        }
+        // macOS moves the box's window to whichever display's menu bar becomes active. The box also moves
+        // when icons right of it change width. Either way the room left of it changed.
+        if let boxWindow = statusBar.boxItem.button?.window {
+            NotificationCenter.default.addObserver(forName: NSWindow.didMoveNotification, object: boxWindow, queue: .main) { [weak self] _ in
+                MainActor.assumeIsolated { self?.scheduleLengthUpdate() }
+            }
         }
     }
 
@@ -164,7 +195,50 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         lengthUpdateTask = Task {
             try? await Task.sleep(for: .milliseconds(250)) // let the new app's menus appear
             guard !Task.isCancelled, statusBar.isCollapsed else { return }
-            statusBar.updateCollapsedLength(collapsedLength(lastSnapshot))
+            let length = collapsedLength(lastSnapshot)
+            if abs(statusBar.separatorItem.length - length) >= 1 {
+                Log.app.info("Collapsed width \(Int(self.statusBar.separatorItem.length)) → \(Int(length)) pt (box at x \(Int(self.statusBar.boxFrame?.minX ?? -1)))")
+                statusBar.updateCollapsedLength(length)
+            }
+            scheduleWidthCheck() // also when unchanged: another app's menus can need a different width
+        }
+    }
+
+    private var widthCheckTask: Task<Void, Never>?
+
+    private func scheduleWidthCheck() {
+        guard statusBar.isCollapsed, StatusBarController.collapsedLengthOverride == nil, Self.menuBarAgentIsRunning else { return }
+        widthCheckTask?.cancel()
+        widthCheckTask = Task { await checkCollapsedWidth() }
+    }
+
+    /// Reads back what MenuBarAgent did with the collapsed separator on the active display and corrects the
+    /// width until every copy of that display's bar hides it: wider while it still shows, narrower when it
+    /// was dropped. Remembers the width that worked. The working range can be narrow (about 20 pt on a
+    /// 1920 pt display), and it depends on the display, the box's position and the app menus in each Space,
+    /// which is more than a formula can know.
+    private func checkCollapsedWidth() async {
+        var search = MenuBarGeometry.SeparatorWidthSearch()
+        for attempt in 0..<8 {
+            try? await Task.sleep(for: .milliseconds(450)) // let the bar re-layout
+            guard !Task.isCancelled, statusBar.isCollapsed, autoHideTask == nil else { return }
+            // Diagnostics only once the check has changed something, so a passing check writes nothing.
+            let event = "width check at \(Int(statusBar.separatorItem.length)) pt"
+            guard let snapshot = await takeSnapshot(event: event, record: attempt > 0),
+                  !Task.isCancelled, statusBar.isCollapsed,
+                  let placement = MenuBarGeometry.combinedPlacement(snapshot.separatorPlacements) else { return }
+            let width = statusBar.separatorItem.length
+            if placement == .hidden {
+                if let key = widthKey() { workingWidths[key] = width }
+                return
+            }
+            guard let next = search.next(after: width, placement: placement) else {
+                Log.app.error("No separator width hides the icons on this display (last \(Int(width)) pt: \(String(describing: placement), privacy: .public))")
+                Diagnostics.write(snapshot: snapshot, statusBar: statusBar, event: "no working width found")
+                return
+            }
+            Log.app.info("Separator \(String(describing: placement), privacy: .public) at \(Int(width)) pt; trying \(Int(next)) pt")
+            statusBar.updateCollapsedLength(next)
         }
     }
 
@@ -412,7 +486,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     /// Debug only: lets a terminal try separator widths without clicking through the menu.
     ///   swift -e 'import Foundation; DistributedNotificationCenter.default().postNotificationName(.init("dev.local.LightBox.debug"), object: "collapse 300", deliverImmediately: true)'
-    /// Commands: "collapse <width>", "expand".
+    /// Commands: "collapse <width|auto>", "width <width>" (try a width, then let the width check correct it), "expand".
     private func installDebugTrigger() {
         DistributedNotificationCenter.default().addObserver(
             forName: Notification.Name("dev.local.LightBox.debug"), object: nil, queue: .main
@@ -437,6 +511,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 statusBar.collapse(length: collapsedLength(snapshot)) // no safety check: debug only
                 try? await Task.sleep(for: .milliseconds(600))
                 await takeSnapshot(event: "debug \(command)")
+                scheduleWidthCheck()
+            case "width":
+                // Sets a collapsed width without fixing it, so the width check can correct it.
+                guard parts.count > 1, let width = Double(parts[1]), statusBar.isCollapsed else { break }
+                workingWidths = [:]
+                statusBar.updateCollapsedLength(CGFloat(width))
+                scheduleWidthCheck()
             case "expand":
                 statusBar.expand()
                 await settleAndRecord(event: "debug expand")

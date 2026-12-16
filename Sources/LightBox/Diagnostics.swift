@@ -18,12 +18,16 @@ enum Diagnostics {
         lines.append("Light Box diagnostics, \(Date().formatted(date: .numeric, time: .standard)), after: \(event)")
         lines.append("macOS \(ProcessInfo.processInfo.operatingSystemVersionString), scan source: \(snapshot.source)")
         lines.append("collapsed: \(statusBar.isCollapsed), separator length: \(statusBar.separatorItem.length)")
+        let activeScreen = statusBar.boxFrame.flatMap { box in NSScreen.screens.first { $0.frame.intersects(box) } }
+        lines.append("screens (Cocoa): \(NSScreen.screens.map { fmt($0.frame) }.joined(separator: " | "))")
+        lines.append("box is on screen: \(activeScreen.map { "\($0.localizedName) \(fmt($0.frame))" } ?? "unknown")")
         lines.append("box window (Cocoa):       \(fmt(statusBar.boxFrame))")
         lines.append("separator window (Cocoa): \(fmt(statusBar.separatorItem.button?.window?.frame))")
         lines.append("box (AX):        \(fmt(snapshot.boxFrame))")
         lines.append("separator (AX):  \(fmt(snapshot.separatorFrame))")
         lines.append("overflow chevron (AX): \(fmt(snapshot.overflowFrame))")
         lines.append("boundary x: \(boundary.map { String(format: "%.1f", $0) } ?? "nil")")
+        lines.append("separator in each copy of this display's bar: \(snapshot.separatorPlacements.map { "\($0)" }.joined(separator: ", "))")
         lines.append("")
         lines.append("items (\(snapshot.items.count)), [box] = shown in the panel:")
         for item in snapshot.items.sorted(by: { $0.frame.minX < $1.frame.minX }) {

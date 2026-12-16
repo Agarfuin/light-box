@@ -67,6 +67,74 @@ struct MenuBarGeometryTests {
         #expect(MenuBarGeometry.collapsedSeparatorLength(boxMinX: 500, statusAreaMinX: 600) == 40)
     }
 
+    @Test func statusAreaStartsAtNotchOnBuiltInDisplay() {
+        // 14" MacBook Pro: the notch ends at 848.5, past a quarter of the width.
+        #expect(MenuBarGeometry.statusAreaMinX(screenFrame: screen, notchRightX: 848.5) == 848.5)
+    }
+
+    @Test func firstGuessOnExternalDisplayIsInMeasuredRange() {
+        // 1920 pt display right of the built-in one. Measured on macOS 27.3 with the box at 2909: 910–930 pt
+        // hid the icons in every Space, 880 pt left a gap, 945 pt was dropped.
+        let external = CGRect(x: 1512, y: -98, width: 1920, height: 1080)
+        let minX = MenuBarGeometry.statusAreaMinX(screenFrame: external, notchRightX: nil)
+        #expect(minX == 1992, "got \(minX)")
+        let width = MenuBarGeometry.collapsedSeparatorLength(
+            boxMinX: 2909, statusAreaMinX: minX, maxLength: MenuBarGeometry.maxSeparatorLength(screenFrame: external)
+        )
+        #expect((910...930).contains(width))
+    }
+
+    @Test func separatorPlacementFromChevron() {
+        // Readings from macOS 27.3 on the 1920 pt display, box at 2909.
+        let hidden = MenuBarGeometry.separatorPlacement(
+            separatorFrame: CGRect(x: 1975, y: 0, width: 926, height: 30), chevronFrame: CGRect(x: 2884, y: 1, width: 18, height: 27))
+        #expect(hidden == .hidden)
+        let chevronFarLeft = MenuBarGeometry.separatorPlacement(
+            separatorFrame: CGRect(x: 2013, y: 0, width: 896, height: 30), chevronFrame: CGRect(x: 1988, y: 1, width: 18, height: 27))
+        #expect(chevronFarLeft == .showing)
+        let noChevron = MenuBarGeometry.separatorPlacement(
+            separatorFrame: CGRect(x: 2493, y: 0, width: 416, height: 30), chevronFrame: nil)
+        #expect(noChevron == .showing)
+        #expect(MenuBarGeometry.separatorPlacement(separatorFrame: nil, chevronFrame: nil) == .dropped)
+    }
+
+    @Test func everyCopyMustHide() {
+        #expect(MenuBarGeometry.combinedPlacement([.hidden, .hidden]) == .hidden)
+        #expect(MenuBarGeometry.combinedPlacement([.hidden, .showing]) == .showing)
+        #expect(MenuBarGeometry.combinedPlacement([.showing, .dropped]) == .dropped)
+        #expect(MenuBarGeometry.combinedPlacement([]) == nil)
+    }
+
+    @Test func widthSearchFindsNarrowRange() {
+        // Pretend widths 905–935 work: below shows, above is dropped.
+        func placement(_ width: CGFloat) -> MenuBarGeometry.SeparatorPlacement {
+            width < 905 ? .showing : width > 935 ? .dropped : .hidden
+        }
+        for start in [651.0, 797, 1300] as [CGFloat] {
+            var search = MenuBarGeometry.SeparatorWidthSearch()
+            var width = start
+            var tries = 0
+            while let next = search.next(after: width, placement: placement(width)) {
+                width = next
+                tries += 1
+            }
+            #expect(placement(width) == .hidden, "start \(start) ended at \(width)")
+            #expect(tries <= 8)
+        }
+    }
+
+    @Test func widthSearchGivesUpWhenNothingWorks() {
+        var search = MenuBarGeometry.SeparatorWidthSearch()
+        var width: CGFloat = 900
+        var tries = 0
+        // Shows up to 940, dropped from 941: no width hides it.
+        while let next = search.next(after: width, placement: width <= 940 ? .showing : .dropped), tries < 20 {
+            width = next
+            tries += 1
+        }
+        #expect(tries < 20)
+    }
+
     @Test func flowLayoutWraps() {
         let sizes = Array(repeating: CGSize(width: 30, height: 22), count: 5)
         let result = MenuBarGeometry.flowLayout(sizes: sizes, maxWidth: 100, spacing: 4)
