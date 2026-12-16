@@ -98,6 +98,35 @@ struct MenuBarGeometryTests {
         #expect(MenuBarGeometry.separatorPlacement(separatorFrame: nil, chevronFrame: nil) == .dropped)
     }
 
+    @Test func boxIconsHiddenPerCopy() {
+        // Readings from macOS 27.3: four icons in the box, a 1920 pt external display and a full built-in one.
+        let chevronByBox = CGRect(x: 2884, y: 1, width: 18, height: 27)
+        let stacked = [CGRect(x: 2863, y: 0, width: 38, height: 30), CGRect(x: 2867, y: 0, width: 34, height: 30)]
+        #expect(MenuBarGeometry.boxIconsHidden(
+            inBoxFrames: stacked, separatorFrame: CGRect(x: 1953, y: 0, width: 946, height: 30), chevronFrame: chevronByBox))
+
+        // The built-in display's 217 pt on the external bar: an empty gap, icons visible, no chevron.
+        #expect(!MenuBarGeometry.boxIconsHidden(
+            inBoxFrames: [CGRect(x: 2528, y: 0, width: 38, height: 30)],
+            separatorFrame: CGRect(x: 2674, y: 0, width: 233, height: 30), chevronFrame: nil))
+
+        // The Teams Space at 813 pt: the chevron far left of the separator, so the separator is a gap.
+        #expect(!MenuBarGeometry.boxIconsHidden(
+            inBoxFrames: [CGRect(x: 1978, y: 0, width: 38, height: 30)],
+            separatorFrame: CGRect(x: 2090, y: 0, width: 829, height: 30),
+            chevronFrame: CGRect(x: 2065, y: 1, width: 18, height: 27)))
+
+        // The full built-in bar at 930 pt: the separator was dropped, but macOS keeps the icons in its overflow.
+        #expect(MenuBarGeometry.boxIconsHidden(
+            inBoxFrames: [CGRect(x: 1019, y: 0, width: 38, height: 33), CGRect(x: 1023, y: 0, width: 34, height: 33)],
+            separatorFrame: nil, chevronFrame: CGRect(x: 1040, y: 1, width: 18, height: 30)))
+
+        // A built-in bar with room: the dropped separator lets the icons back into the bar.
+        #expect(!MenuBarGeometry.boxIconsHidden(
+            inBoxFrames: [CGRect(x: 900, y: 0, width: 38, height: 33)],
+            separatorFrame: nil, chevronFrame: nil))
+    }
+
     @Test func everyCopyMustHide() {
         #expect(MenuBarGeometry.combinedPlacement([.hidden, .hidden]) == .hidden)
         #expect(MenuBarGeometry.combinedPlacement([.hidden, .showing]) == .showing)
@@ -110,22 +139,33 @@ struct MenuBarGeometryTests {
         func placement(_ width: CGFloat) -> MenuBarGeometry.SeparatorPlacement {
             width < 905 ? .showing : width > 935 ? .dropped : .hidden
         }
-        for start in [651.0, 797, 1300] as [CGFloat] {
-            var search = MenuBarGeometry.SeparatorWidthSearch()
-            var width = start
-            var tries = 0
-            while let next = search.next(after: width, placement: placement(width)) {
-                width = next
-                tries += 1
+        for upperGuess in [nil, 930] as [CGFloat?] {
+            for start in [219.0, 651, 797, 1300] as [CGFloat] {
+                var search = MenuBarGeometry.SeparatorWidthSearch(upperGuess: upperGuess)
+                var width = start
+                var tries = 0
+                while let next = search.next(after: width, placement: placement(width)) {
+                    width = next
+                    tries += 1
+                }
+                #expect(placement(width) == .hidden, "start \(start), guess \(String(describing: upperGuess)): ended at \(width)")
+                #expect(tries <= 10)
             }
-            #expect(placement(width) == .hidden, "start \(start) ended at \(width)")
-            #expect(tries <= 8)
         }
     }
 
+    @Test func widthSearchJumpsToUpperGuess() {
+        // Seen on macOS 27.3: the external display started from the built-in display's 219 pt and crept
+        // up 15% at a time, moving the icons on every step. With the display's widest width as a guess it
+        // takes one step.
+        var search = MenuBarGeometry.SeparatorWidthSearch(upperGuess: 930)
+        #expect(search.next(after: 219, placement: .showing) == 930)
+        #expect(search.next(after: 930, placement: .hidden) == nil)
+    }
+
     @Test func widthSearchGivesUpWhenNothingWorks() {
-        var search = MenuBarGeometry.SeparatorWidthSearch()
-        var width: CGFloat = 900
+        var search = MenuBarGeometry.SeparatorWidthSearch(upperGuess: 930)
+        var width: CGFloat = 698
         var tries = 0
         // Shows up to 940, dropped from 941: no width hides it.
         while let next = search.next(after: width, placement: width <= 940 ? .showing : .dropped), tries < 20 {
@@ -133,6 +173,7 @@ struct MenuBarGeometryTests {
             tries += 1
         }
         #expect(tries < 20)
+        #expect(search.bestEffort.map { (930...940).contains($0) } == true)
     }
 
     @Test func flowLayoutWraps() {
