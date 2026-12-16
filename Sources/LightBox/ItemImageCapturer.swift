@@ -1,4 +1,5 @@
 import AppKit
+import LightBoxCore
 import ScreenCaptureKit
 
 /// Takes pictures of menu bar icons with ScreenCaptureKit. Needs Screen Recording permission.
@@ -24,7 +25,7 @@ final class ItemImageCapturer {
 
         let statusLevel = Int(CGWindowLevelForKey(.statusWindow))
         let windows = content.windows.filter { $0.windowLayer == statusLevel && $0.frame.width >= 1 }
-        let scale = NSScreen.main?.backingScaleFactor ?? 2
+        let screens = NSScreen.screens.map { (MenuBarGeometry.flip($0.frame, primaryScreenHeight: Screens.primaryHeight), $0.backingScaleFactor) }
 
         var images: [String: NSImage] = [:]
         for item in items {
@@ -37,6 +38,9 @@ final class ItemImageCapturer {
                 continue
             }
             let source = item.frame.offsetBy(dx: -window.frame.minX, dy: -window.frame.minY)
+            // The display the icon is on: a 1x external display next to a 2x built-in one.
+            let scale = screens.first { $0.0.contains(CGPoint(x: item.frame.midX, y: item.frame.midY)) }?.1
+                ?? NSScreen.main?.backingScaleFactor ?? 2
             let config = SCStreamConfiguration()
             config.sourceRect = source
             config.width = max(1, Int(source.width * scale))
