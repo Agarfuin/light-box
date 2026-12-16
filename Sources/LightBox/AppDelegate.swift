@@ -88,6 +88,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     private func separatorIsLeftOfBox(_ snapshot: MenuBarSnapshot?) -> Bool {
+        if let verdict = snapshot?.separatorLeftOfBox { return verdict }
         if let separator = snapshot?.separatorFrame, let box = snapshot?.boxFrame {
             return separator.maxX <= box.minX + 1
         }
@@ -175,6 +176,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         NotificationCenter.default.addObserver(forName: NSApplication.didChangeScreenParametersNotification, object: nil, queue: .main) { [weak self] _ in
             MainActor.assumeIsolated {
                 self?.workingWidths = [:]
+                self?.settledWithoutFix = [:]
+                self?.sharingTried = [:]
                 self?.scheduleLengthUpdate()
             }
         }
@@ -218,28 +221,99 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     /// 1920 pt display), and it depends on the display, the box's position and the app menus in each Space,
     /// which is more than a formula can know.
     private func checkCollapsedWidth() async {
-        var search = MenuBarGeometry.SeparatorWidthSearch()
-        for attempt in 0..<8 {
+        // The check is only good for the display and box position it started on. With several displays
+        // the box moves whenever the other display's menu bar becomes active (AutoRaise, or a click on a
+        // window there); a reading taken before the move must not be filed under the new place.
+        guard let key = widthKey(), let screen = boxScreen() else { return }
+        if let settled = settledWithoutFix[key], Date().timeIntervalSince(settled) < 600 { return }
+
+        var search = MenuBarGeometry.SeparatorWidthSearch(upperGuess: MenuBarGeometry.maxSeparatorLength(screenFrame: screen.frame))
+        for attempt in 0..<10 {
             try? await Task.sleep(for: .milliseconds(450)) // let the bar re-layout
-            guard !Task.isCancelled, statusBar.isCollapsed, autoHideTask == nil else { return }
+            guard !Task.isCancelled, statusBar.isCollapsed, autoHideTask == nil, widthKey() == key else { return }
             // Diagnostics only once the check has changed something, so a passing check writes nothing.
             let event = "width check at \(Int(statusBar.separatorItem.length)) pt"
             guard let snapshot = await takeSnapshot(event: event, record: attempt > 0),
-                  !Task.isCancelled, statusBar.isCollapsed,
-                  let placement = MenuBarGeometry.combinedPlacement(snapshot.separatorPlacements) else { return }
+                  !Task.isCancelled, statusBar.isCollapsed, widthKey() == key,
+                  var placement = MenuBarGeometry.combinedPlacement(snapshot.separatorPlacements) else { return }
             let width = statusBar.separatorItem.length
-            if placement == .hidden {
-                if let key = widthKey() { workingWidths[key] = width }
+            // Done when the icons in the box are hidden on this display. That can include a dropped
+            // separator, on a bar so full that macOS keeps the icons in its overflow anyway.
+            let hidden = snapshot.boxHiddenOnPreferredDisplay ?? (placement == .hidden)
+            if hidden {
+                workingWidths[key] = width
+                settledWithoutFix[key] = nil
+                await shareWidthAcrossDisplays(key: key, width: width, snapshot: snapshot)
                 return
             }
+            if placement == .hidden { placement = .showing } // icons still show: go wider
+            // A remembered width that no longer works is forgotten, not searched from next time.
+            if attempt == 0 { workingWidths[key] = nil }
             guard let next = search.next(after: width, placement: placement) else {
-                Log.app.error("No separator width hides the icons on this display (last \(Int(width)) pt: \(String(describing: placement), privacy: .public))")
-                Diagnostics.write(snapshot: snapshot, statusBar: statusBar, event: "no working width found")
+                settle(key: key, search: search, last: width, snapshot: snapshot)
                 return
             }
             Log.app.info("Separator \(String(describing: placement), privacy: .public) at \(Int(width)) pt; trying \(Int(next)) pt")
             statusBar.updateCollapsedLength(next)
         }
+        guard !Task.isCancelled, statusBar.isCollapsed, widthKey() == key else { return }
+        settle(key: key, search: search, last: statusBar.separatorItem.length, snapshot: lastSnapshot)
+    }
+
+    /// Every display with its own menu bar shows our status items at the same width, so the display that
+    /// is not active shows the icons whenever its width differs, and AutoRaise switches the active display
+    /// each time the pointer crosses over. When the other display's working width also hides the icons
+    /// here (seen with a built-in display whose bar is full: macOS keeps the icons in its overflow even
+    /// after dropping a wide separator), use that one width everywhere. Otherwise go back to `width`.
+    private func shareWidthAcrossDisplays(key: String, width: CGFloat, snapshot: MenuBarSnapshot) async {
+        guard snapshot.boxHiddenByDisplay.contains(where: { !$0.hidden }) else { return } // all hidden already
+        if let tried = sharingTried[key], Date().timeIntervalSince(tried) < 600 { return }
+        let display = key.split(separator: "@").first.map(String.init)
+        let candidates = Set(workingWidths
+            .filter { $0.key.split(separator: "@").first.map(String.init) != display }
+            .map(\.value))
+            .filter { abs($0 - width) >= 1 }
+            .sorted(by: >)
+        for candidate in candidates {
+            statusBar.updateCollapsedLength(candidate)
+            try? await Task.sleep(for: .milliseconds(450))
+            guard !Task.isCancelled, statusBar.isCollapsed, widthKey() == key,
+                  let shared = await takeSnapshot(event: "try \(Int(candidate)) pt on every display", record: false),
+                  !Task.isCancelled, statusBar.isCollapsed, widthKey() == key else { return }
+            if !shared.boxHiddenByDisplay.isEmpty, shared.boxHiddenByDisplay.allSatisfy(\.hidden) {
+                Log.app.info("\(Int(candidate)) pt hides the icons on every display; using it here too")
+                workingWidths[key] = candidate
+                Diagnostics.write(snapshot: shared, statusBar: statusBar, event: "one width for every display: \(Int(candidate)) pt")
+                return
+            }
+        }
+        sharingTried[key] = Date()
+        if abs(statusBar.separatorItem.length - width) >= 1 { statusBar.updateCollapsedLength(width) }
+    }
+
+    /// When sharing a width across displays was last tried and failed, by display and box position.
+    private var sharingTried: [String: Date] = [:]
+
+    /// Displays and box positions where no width hid the separator in every copy of the bar, with when that
+    /// was found out. Not searched again for 10 minutes, so the icons don't keep moving.
+    private var settledWithoutFix: [String: Date] = [:]
+
+    /// No width hid the separator everywhere (for example one Space's app menus leave more room than the
+    /// widest width MenuBarAgent keeps). Keeps the widest width that was not dropped, which hides the most.
+    private func settle(key: String, search: MenuBarGeometry.SeparatorWidthSearch, last: CGFloat, snapshot: MenuBarSnapshot?) {
+        let best = search.bestEffort ?? last
+        Log.app.error("No separator width hides the icons in every copy of this display's bar; keeping \(Int(best)) pt")
+        if abs(statusBar.separatorItem.length - best) >= 1 { statusBar.updateCollapsedLength(best) }
+        workingWidths[key] = best
+        settledWithoutFix[key] = Date()
+        if let snapshot {
+            Diagnostics.write(snapshot: snapshot, statusBar: statusBar, event: "no width hides every copy; kept \(Int(best)) pt")
+        }
+    }
+
+    private func boxScreen() -> NSScreen? {
+        guard let box = statusBar.boxFrame else { return nil }
+        return NSScreen.screens.first { $0.frame.intersects(box) }
     }
 
     private func expand(event: String) {
@@ -516,6 +590,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 // Sets a collapsed width without fixing it, so the width check can correct it.
                 guard parts.count > 1, let width = Double(parts[1]), statusBar.isCollapsed else { break }
                 workingWidths = [:]
+                settledWithoutFix = [:]
+                sharingTried = [:]
                 statusBar.updateCollapsedLength(CGFloat(width))
                 scheduleWidthCheck()
             case "expand":

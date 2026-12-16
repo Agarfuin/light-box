@@ -28,6 +28,7 @@ enum Diagnostics {
         lines.append("overflow chevron (AX): \(fmt(snapshot.overflowFrame))")
         lines.append("boundary x: \(boundary.map { String(format: "%.1f", $0) } ?? "nil")")
         lines.append("separator in each copy of this display's bar: \(snapshot.separatorPlacements.map { "\($0)" }.joined(separator: ", "))")
+        lines.append("box icons hidden per display: \(snapshot.boxHiddenByDisplay.map { "x=\(Int($0.displayFrame.minX)): \($0.hidden)" }.joined(separator: ", "))")
         lines.append("")
         lines.append("items (\(snapshot.items.count)), [box] = shown in the panel:")
         for item in snapshot.items.sorted(by: { $0.frame.minX < $1.frame.minX }) {

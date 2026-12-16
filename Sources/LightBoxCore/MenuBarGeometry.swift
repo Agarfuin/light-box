@@ -104,6 +104,21 @@ public enum MenuBarGeometry {
         return .hidden
     }
 
+    /// Whether one copy of the bar hides the icons that are in the box: each of them is stacked under
+    /// macOS's chevron, and the separator is not showing as an empty gap (either it is in the overflow
+    /// too, or MenuBarAgent dropped it). A dropped separator is fine here when the bar is so full that
+    /// macOS keeps the icons in its overflow anyway, which is what lets one width serve two displays.
+    ///
+    /// - Parameters:
+    ///   - inBoxFrames: this copy's frames of the icons in the box.
+    ///   - separatorFrame: this copy's separator frame; nil when MenuBarAgent dropped it.
+    ///   - chevronFrame: this copy's overflow chevron; nil when nothing overflows.
+    public static func boxIconsHidden(inBoxFrames: [CGRect], separatorFrame: CGRect?, chevronFrame: CGRect?) -> Bool {
+        guard let chevronFrame else { return false } // nothing in the overflow: the icons or the gap show
+        if let separatorFrame, chevronFrame.minX <= separatorFrame.minX { return false } // gap before the box
+        return inBoxFrames.allSatisfy { $0.width < 1 || chevronFrame.intersection($0).width >= 1 }
+    }
+
     /// One display has a copy of the bar for each Space, each laid out for that Space's app menus. The
     /// width is right only when every copy hides the separator. Dropped wins, since only a narrower width
     /// can fix it. nil when there was nothing to read.
@@ -115,16 +130,27 @@ public enum MenuBarGeometry {
     }
 
     /// Narrows in on a width that hides the separator: wider while it shows, narrower when it is dropped.
+    ///
+    /// Every try moves the icons in the menu bar, so it takes few, large steps. While the separator shows
+    /// and nothing has been dropped yet, it jumps straight to `upperGuess` (the widest width the display
+    /// is expected to take, `maxSeparatorLength`). Past that, it goes up in small steps. Once it has a
+    /// too narrow and a too wide width, it halves the gap.
     public struct SeparatorWidthSearch: Sendable {
         /// The widest width seen still showing.
         public private(set) var tooNarrow: CGFloat?
         /// The narrowest width seen dropped.
         public private(set) var tooWide: CGFloat?
+        public let upperGuess: CGFloat?
         public let resolution: CGFloat
 
-        public init(resolution: CGFloat = 4) {
+        public init(upperGuess: CGFloat? = nil, resolution: CGFloat = 4) {
+            self.upperGuess = upperGuess
             self.resolution = resolution
         }
+
+        /// The best width found when none hid the separator: the widest one MenuBarAgent kept, which
+        /// hides the most.
+        public var bestEffort: CGFloat? { tooNarrow }
 
         /// The width to try after `width` gave `placement`; nil when it is hidden, or when no width is left
         /// to try between the too narrow and too wide ones.
@@ -139,7 +165,9 @@ public enum MenuBarGeometry {
                 guard high - low > 2 * resolution else { return nil }
                 return ((low + high) / 2).rounded()
             case let (low?, nil):
-                return (low + max(60, low * 0.15)).rounded()
+                guard let upperGuess else { return (low + max(60, low * 0.15)).rounded() }
+                if upperGuess > low + resolution { return upperGuess.rounded() }
+                return (low + max(20, low * 0.05)).rounded() // past the guess: small steps
             case let (nil, high?):
                 guard high > 40 else { return nil }
                 return max(40, (high * 0.8).rounded())

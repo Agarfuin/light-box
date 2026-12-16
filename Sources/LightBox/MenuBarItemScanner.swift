@@ -16,6 +16,17 @@ struct MenuBarSnapshot {
     /// macOS 26+: what each copy of the bar on the preferred display did with our separator (one copy
     /// per Space). Empty when unknown, for example before macOS 26.
     var separatorPlacements: [MenuBarGeometry.SeparatorPlacement] = []
+    /// Whether our separator sits left of the box, read from the first copy of the bar (active display
+    /// first) where the two are laid out side by side. On a full bar macOS stacks both under its chevron,
+    /// where their order means nothing. nil when no copy shows them side by side.
+    var separatorLeftOfBox: Bool?
+    /// macOS 26+: for each display with a copy of the bar, whether every copy hides the icons in the box
+    /// (`MenuBarGeometry.boxIconsHidden`). The icons in the box are the apps' icons listed before our
+    /// separator: MenuBarAgent lists each copy's icons in the bar's left-to-right order, even where the
+    /// frames are stacked under the chevron. Empty when no copy shows our separator.
+    var boxHiddenByDisplay: [(displayFrame: CGRect, hidden: Bool)] = []
+    /// `boxHiddenByDisplay` for the preferred display.
+    var boxHiddenOnPreferredDisplay: Bool?
 }
 
 /// Finds the menu bar icons through the Accessibility API.
@@ -201,6 +212,54 @@ enum MenuBarItemScanner {
             guard own.count >= 2 else { return nil }
             return others.min { $0.frame.minX < $1.frame.minX }?.frame
         }
+        func boxFrame(in copy: BarCopy) -> CGRect? {
+            let own = copy.entries.filter(isOwn)
+            if let named = own.first(where: { $0.identifier == boxIdentifier }) { return named.frame }
+            guard own.count >= 2 else { return nil }
+            return own.filter { $0.identifier != separatorIdentifier }.max { $0.frame.minX < $1.frame.minX }?.frame
+        }
+        // The icons in the box, by owner and their order among that owner's icons in the copy's list.
+        func appKeys(in copy: BarCopy) -> [(key: String, entry: RawItem)] {
+            var counts: [pid_t: Int] = [:]
+            return copy.entries.compactMap { entry in
+                guard !entry.isSystem, !isOwn(entry) else { return nil }
+                let n = counts[entry.ownerPID, default: 0]
+                counts[entry.ownerPID] = n + 1
+                return ("\(entry.ownerPID)#\(n)", entry)
+            }
+        }
+        let inBoxKeys: Set<String>? = ordered.lazy.compactMap { copy -> Set<String>? in
+            let own = copy.entries.enumerated().filter { isOwn($0.element) }
+            guard let separatorIndex = own.first(where: { $0.element.identifier == separatorIdentifier })?.offset
+                    ?? (own.count >= 2 ? own.first?.offset : nil) else { return nil }
+            let before = Array(copy.entries.prefix(separatorIndex))
+            return Set(appKeys(in: BarCopy(windowFrame: copy.windowFrame, entries: before)).map(\.key))
+        }.first
+        if let inBoxKeys {
+            var byDisplay: [(displayFrame: CGRect, hidden: Bool)] = []
+            for copy in copies where copy.entries.contains(where: isOwn) {
+                guard let display = copy.windowFrame else { continue }
+                let frames = appKeys(in: copy).filter { inBoxKeys.contains($0.key) }.map(\.entry.frame)
+                let hidden = MenuBarGeometry.boxIconsHidden(
+                    inBoxFrames: frames, separatorFrame: separatorFrame(in: copy), chevronFrame: copy.chevronFrame)
+                if let index = byDisplay.firstIndex(where: { $0.displayFrame.origin == display.origin }) {
+                    byDisplay[index].hidden = byDisplay[index].hidden && hidden
+                } else {
+                    byDisplay.append((display, hidden))
+                }
+            }
+            snapshot.boxHiddenByDisplay = byDisplay
+            snapshot.boxHiddenOnPreferredDisplay = byDisplay.first { $0.displayFrame.contains(point) }?.hidden
+        }
+
+        snapshot.separatorLeftOfBox = ordered.lazy.compactMap { copy -> Bool? in
+            guard let separator = separatorFrame(in: copy), let box = boxFrame(in: copy) else { return nil }
+            if let chevron = copy.chevronFrame,
+               chevron.intersection(separator).width >= 1, chevron.intersection(box).width >= 1 {
+                return nil // both stacked under macOS's chevron
+            }
+            return separator.maxX <= box.minX + 1
+        }.first
         snapshot.separatorPlacements = chevronCopies
             .filter { copy in copy.entries.contains(where: isOwn) }
             .map { MenuBarGeometry.separatorPlacement(separatorFrame: separatorFrame(in: $0), chevronFrame: $0.chevronFrame) }
