@@ -11,6 +11,7 @@ A lightweight macOS menu bar organizer. It puts other apps' menu bar icons into 
 scripts/run.sh            # debug build → build/LightBox.app, quits the old copy, opens the new one
 scripts/build-app.sh      # release build only
 swift test                # unit tests (geometry and layout logic)
+swift scripts/make-icon.swift   # redraw the app icon (Resources/AppIcon.icns)
 build/LightBox.app/Contents/MacOS/LightBox --scan   # print what the icon scan sees, then exit
 ```
 
